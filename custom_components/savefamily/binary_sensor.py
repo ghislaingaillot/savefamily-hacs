@@ -63,7 +63,8 @@ class SaveFamilyOnlineSensor(SaveFamilyEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool:
-        last_fix = self.snapshot.last_fix
-        if last_fix is None:
+        # A watch standing still keeps connecting without a new fix: Connect reports that separately.
+        seen = [t for t in (self.snapshot.last_fix, self.snapshot.last_connection) if t is not None]
+        if not seen:
             return False
-        return dt_util.utcnow() - last_fix <= ONLINE_THRESHOLD
+        return dt_util.utcnow() - max(seen) <= ONLINE_THRESHOLD
