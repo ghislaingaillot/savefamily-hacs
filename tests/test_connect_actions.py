@@ -9,7 +9,11 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from custom_components.savefamily.const import ATTR_PHONE_NUMBER, DOMAIN, SERVICE_CALL_BACK
+from custom_components.savefamily.const import (
+    ATTR_PHONE_NUMBER,
+    DOMAIN,
+    SERVICE_CALL_BACK,
+)
 from custom_components.savefamily.core.protocol import COMMAND_CALL_BACK
 
 from .conftest import FakeApi, make_entry

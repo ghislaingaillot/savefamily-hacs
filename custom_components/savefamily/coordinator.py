@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -19,11 +19,13 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     DATA_LAST_ALARM_IDS,
+    DATA_SEEN_ALARM_KEYS,
     DATA_WATCH_OWNERS,
     DOMAIN,
     EVENT_ALARM,
     POLL_INTERVAL,
     REQUEST_LOCATION_REFRESH_DELAY,
+    SEEN_ALARM_KEYS_MAX,
     SETTINGS_POLL_INTERVAL,
     SIGNAL_WATCH_HANDED_OVER,
     STALE_DEVICE_AFTER,
@@ -62,6 +64,29 @@ class _SkippedWatches:
         return True
 
 
+class _SeenAlarms:
+    """Keys of the alarms of one watch already reported, for alarms without a unique id (Connect).
+
+    Bounded: when a key is forgotten, the floor rises to its id (the creation time), and nothing at
+    or below the floor counts as new. Otherwise an old alert that slides back into the newest-N window,
+    once a newer one is deleted on the server, would be reported again.
+    """
+
+    def __init__(self, floor: int) -> None:
+        self._ids: dict[Hashable, int] = {}
+        self.floor = floor
+
+    def is_new(self, alarm: SaveFamilyAlarm) -> bool:
+        return alarm.key not in self._ids and alarm.id > self.floor
+
+    def add(self, alarms: Iterable[SaveFamilyAlarm]) -> None:
+        for alarm in alarms:
+            self._ids.setdefault(alarm.key, alarm.id)
+        while len(self._ids) > SEEN_ALARM_KEYS_MAX:
+            oldest = min(self._ids, key=self._ids.__getitem__)
+            self.floor = max(self.floor, self._ids.pop(oldest))
+
+
 class _DelayedRefreshMixin:
     """One pending delayed refresh at a time, cancelled on shutdown."""
 
@@ -87,7 +112,7 @@ class _DelayedRefreshMixin:
 
 
 class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinator[dict[str, SaveFamilyWatchState]]):
-    def __init__(self, hass: HomeAssistant, client: SaveFamilyClient) -> None:
+    def __init__(self, hass: HomeAssistant, client: SaveFamilyClient, *, keyed_alarms: bool = False) -> None:
         super().__init__(
             hass,
             _LOGGER,
@@ -95,6 +120,8 @@ class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinato
             update_interval=POLL_INTERVAL,
         )
         self.client = client
+        # Alarms without a unique, increasing id (Connect alerts) are told apart by their key.
+        self._keyed_alarms = keyed_alarms
         # When a successful poll last listed each watch this entry handles.
         self.last_shown: dict[str, datetime] = {}
         # Watches the account listed at the last successful poll, handled here or not.
@@ -113,6 +140,11 @@ class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinato
         """Highest alarm id seen per watch, shared so that it follows a watch to another entry."""
         return self.hass.data.setdefault(DATA_LAST_ALARM_IDS, {})
 
+    @property
+    def _seen_alarm_keys(self) -> dict[str, _SeenAlarms]:
+        """Alarms already reported per watch (keyed alarms), shared like the last alarm ids."""
+        return self.hass.data.setdefault(DATA_SEEN_ALARM_KEYS, {})
+
     async def _async_update_data(self) -> dict[str, SaveFamilyWatchState]:
         entry_id = self.config_entry.entry_id
         try:
@@ -124,9 +156,9 @@ class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinato
                 for did, state in listed.items()
                 if did not in skip.skipped and self._async_may_handle(did)
             }
-            last_alarm_ids: dict[str, int | None] = {}
+            record_alarms: dict[str, Callable[[], None] | None] = {}
             for did, state in states.items():
-                new_alarms, last_alarm_ids[did] = await self._async_new_alarms(did)
+                new_alarms, record_alarms[did] = await self._async_new_alarms(did)
                 states[did] = replace(state, new_alarms=tuple(new_alarms))
         except SaveFamilyUpgradeRequiredError as exc:
             raise ConfigEntryError(str(exc)) from exc
@@ -148,11 +180,14 @@ class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinato
                 del states[did]
                 continue
             self.last_shown[did] = now
-            if (last_alarm_id := last_alarm_ids[did]) is not None:
-                self._last_alarm_ids[did] = last_alarm_id
+            if (record := record_alarms[did]) is not None:
+                record()
         self._async_take_over_stale_watches(listed.keys() - states.keys(), now)
 
         for did, state in states.items():
+            if state.connected:
+                # A command refused while the server reported the watch disconnected left this.
+                persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{did}_offline")
             for alarm in state.new_alarms:
                 self.hass.bus.async_fire(
                     EVENT_ALARM,
@@ -244,22 +279,54 @@ class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinato
         if self.data:
             self.data.pop(did, None)
 
-    async def _async_new_alarms(self, did: str) -> tuple[list[SaveFamilyAlarm], int | None]:
-        """New alarms of the watch, and the highest alarm id now seen (None leaves it unchanged)."""
+    async def _async_new_alarms(
+        self, did: str
+    ) -> tuple[list[SaveFamilyAlarm], Callable[[], None] | None]:
+        """New alarms of the watch, and how to record them as seen once the whole poll succeeded.
+
+        Recording is None when the alarms could not be read: nothing changes.
+        """
         try:
             alarms = await self.client.async_find_alarms(did)
         except (SaveFamilyAuthError, SaveFamilyUpgradeRequiredError):
             raise
         except SaveFamilyError as exc:
-            _LOGGER.debug("v2_findAlarmInfo failed for %s: %s", did, exc)
+            _LOGGER.debug("Reading alarms failed for %s: %s", did, exc)
             return [], None
+
+        if self._keyed_alarms:
+            return self._new_keyed_alarms(did, alarms)
 
         newest = max((alarm.id for alarm in alarms), default=0)
         if did not in self._last_alarm_ids:
             # Alarms already there when Home Assistant starts are not replayed.
-            return [], newest
-        last_seen = self._last_alarm_ids[did]
-        return [alarm for alarm in alarms if alarm.id > last_seen], max(last_seen, newest)
+            new: list[SaveFamilyAlarm] = []
+            last_seen = newest
+        else:
+            new = [alarm for alarm in alarms if alarm.id > self._last_alarm_ids[did]]
+            last_seen = max(self._last_alarm_ids[did], newest)
+
+        def _record() -> None:
+            self._last_alarm_ids[did] = last_seen
+
+        return new, _record
+
+    def _new_keyed_alarms(
+        self, did: str, alarms: list[SaveFamilyAlarm]
+    ) -> tuple[list[SaveFamilyAlarm], Callable[[], None]]:
+        """Alarms whose key was not reported yet; the id (creation time) only orders them."""
+        if (seen := self._seen_alarm_keys.get(did)) is not None:
+            new = [alarm for alarm in alarms if seen.is_new(alarm)]
+        else:
+            # Alarms already there when Home Assistant starts are not replayed, nor older ones the
+            # server did not list: the window may be full, or an alert unreadable.
+            seen = _SeenAlarms(min((alarm.id for alarm in alarms), default=0))
+            new = []
+
+        def _record() -> None:
+            self._seen_alarm_keys.setdefault(did, seen).add(alarms)
+
+        return new, _record
 
     async def async_request_location(self, did: str) -> None:
         if await self.async_send_command(did, COMMAND_REQUEST_LOCATION, with_model=True):

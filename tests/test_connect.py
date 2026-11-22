@@ -6,12 +6,15 @@ import asyncio
 from typing import Any
 
 import pytest
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, EVENT_STATE_CHANGED
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
     AiohttpClientMockResponse,
@@ -19,6 +22,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 
 from custom_components.savefamily.connect.client import (
     API_BASE,
+    LISTS_REFRESH_INTERVAL,
     SaveFamilyConnectClient,
     SaveFamilyConnectCodeError,
 )
@@ -27,18 +31,26 @@ from custom_components.savefamily.const import (
     CONF_BACKEND,
     CONF_LOGINNAME,
     CONF_REFRESH_TOKEN,
+    DATA_SEEN_ALARM_KEYS,
     DOMAIN,
+    EVENT_ALARM,
+    SEEN_ALARM_KEYS_MAX,
 )
 from custom_components.savefamily.core.protocol import (
+    ALARM_FETCH_COUNT,
     SaveFamilyAuthError,
     SaveFamilyError,
     SaveFamilyHTTPError,
     SaveFamilyResponseError,
 )
 
-DID ="860000000000001"
+DID = "860000000000001"
 DEVICE_ID = "device-1"
 POSITION = {"latitude": 48.85, "longitude": 2.35, "hpe": 20, "steps": 1200, "positionDate": 1_700_000_000_000}
+
+
+def alert(alert_type: str, created_ms: int) -> dict[str, Any]:
+    return {"type": alert_type, "createdAt": created_ms, "reportedAt": created_ms}
 
 
 def mock_gateway(
@@ -46,12 +58,26 @@ def mock_gateway(
     *,
     position: Any = POSITION,
     refresh_status: int = 200,
+    alerts: Any = None,
+    commands: list[str] | None = None,
+    contact_lists: Any = None,
+    geofences_status: int = 200,
+    commands_status: int = 200,
+    disconnected: bool | None = None,
     last_connection: int | None = None,
 ) -> None:
     """A Connect account with one watch, as the gateway answers it."""
-    device = {"id": DEVICE_ID, "identificator": DID, "battery": 76, "type": "watch"}
+    device = {
+        "id": DEVICE_ID,
+        "identificator": DID,
+        "battery": 76,
+        "type": "watch",
+        "capabilities": {"commands": {"enabled": True, "types": commands or []}},
+    }
     if last_connection is not None:
         device["lastConnection"] = last_connection
+    if disconnected is not None:
+        device["flags"] = {"isDisconnect": disconnected}
     aioclient_mock.clear_requests()
     if refresh_status == 200:
         aioclient_mock.post(
@@ -68,6 +94,19 @@ def mock_gateway(
         f"{API_BASE}/devices/{DEVICE_ID}/positions/latest",
         json={} if position is None else {"item": position},
     )
+    if isinstance(alerts, str):
+        aioclient_mock.get(f"{API_BASE}/devices/{DEVICE_ID}/alerts", text=alerts)
+    else:
+        answer = alerts if isinstance(alerts, dict) else {"items": alerts or []}
+        aioclient_mock.get(f"{API_BASE}/devices/{DEVICE_ID}/alerts", json=answer)
+    if contact_lists is None:
+        contact_lists = {"items": [{"type": "emergency", "contacts": [{}, {}]}]}
+    aioclient_mock.get(f"{API_BASE}/devices/{DEVICE_ID}/contact-lists", json=contact_lists)
+    if geofences_status == 200:
+        aioclient_mock.get(f"{API_BASE}/devices/{DEVICE_ID}/geofences", json={"items": [{}], "total": 1})
+    else:
+        aioclient_mock.get(f"{API_BASE}/devices/{DEVICE_ID}/geofences", status=geofences_status, text="{}")
+    aioclient_mock.post(f"{API_BASE}/commands", status=commands_status, text="OK")
 
 
 def make_connect_entry() -> MockConfigEntry:
@@ -101,6 +140,19 @@ async def test_setup_stores_the_rotated_refresh_token(hass: HomeAssistant, aiocl
     assert _state(hass, "sensor", "battery").state == "76"
     tracker = _state(hass, "device_tracker", "location")
     assert (tracker.attributes["latitude"], tracker.attributes["longitude"]) == (48.85, 2.35)
+
+
+async def test_unload_after_shutdown_logs_no_error(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, caplog: pytest.LogCaptureFixture
+) -> None:
+    mock_gateway(aioclient_mock)
+    entry = await _setup(hass)
+
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    assert "Unable to remove unknown job listener" not in caplog.text
 
 
 @pytest.mark.parametrize("status", [400, 401, 404])
@@ -202,6 +254,260 @@ async def test_rotated_token_is_stored_when_the_caller_is_cancelled(
     assert client.refresh_token == "rotated"
 
 
+async def _poll(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    await entry.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+
+async def test_alerts_created_in_the_same_millisecond_all_fire(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock, alerts=[alert("lowBattery", 1_000)])
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+
+    # The zone exit is seen first; the SOS of the same millisecond is listed only at the next poll.
+    mock_gateway(aioclient_mock, alerts=[alert("geofenceOut", 2_000), alert("lowBattery", 1_000)])
+    await _poll(hass, entry)
+    mock_gateway(
+        aioclient_mock, alerts=[alert("sos", 2_000), alert("geofenceOut", 2_000), alert("lowBattery", 1_000)]
+    )
+    await _poll(hass, entry)
+
+    assert [event.data["type"] for event in events] == ["geofence_exit", "sos"]
+    assert _state(hass, "event", "alarm").attributes["event_type"] == "sos"
+
+
+def _alarm_entity_events(hass: HomeAssistant) -> list[str]:
+    """Event types the alarm event entity fires, one per state write."""
+    entity_id = er.async_get(hass).async_get_entity_id("event", DOMAIN, f"{DID}_alarm")
+    fired: list[str] = []
+
+    @callback
+    def _changed(event) -> None:
+        if event.data["entity_id"] == entity_id and (new := event.data["new_state"]):
+            fired.append(new.attributes["event_type"])
+
+    hass.bus.async_listen(EVENT_STATE_CHANGED, _changed)
+    return fired
+
+
+async def test_alert_of_the_same_millisecond_listed_late_fires(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock)
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+    entity_events = _alarm_entity_events(hass)
+
+    # A low battery created in the same millisecond as a zone exit, listed one poll later.
+    mock_gateway(aioclient_mock, alerts=[alert("geofenceOut", 2_000)])
+    await _poll(hass, entry)
+    mock_gateway(aioclient_mock, alerts=[alert("lowBattery", 2_000), alert("geofenceOut", 2_000)])
+    await _poll(hass, entry)
+    # Listed again: already reported.
+    await _poll(hass, entry)
+
+    assert [event.data["type"] for event in events] == ["geofence_exit", "low_battery"]
+    assert entity_events == ["geofence_exit", "low_battery"]
+
+
+async def test_failed_poll_does_not_replay_alerts_on_the_entity(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock)
+    entry = await _setup(hass)
+    entity_events = _alarm_entity_events(hass)
+
+    mock_gateway(aioclient_mock, alerts=[alert("sos", 2_000)])
+    await _poll(hass, entry)
+    # A failed poll notifies the listeners again with the previous data.
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(f"{API_BASE}/devices/", text="<html>Maintenance</html>")
+    await _poll(hass, entry)
+
+    assert entity_events == ["sos"]
+
+
+async def test_old_alert_back_in_the_window_does_not_fire(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    # A full window at startup: older alerts may exist beyond it.
+    window = [alert("geofenceIn", 1_000 + i) for i in range(ALARM_FETCH_COUNT, 0, -1)]
+    mock_gateway(aioclient_mock, alerts=window)
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+
+    # The newest alert is deleted on the server: an older SOS slides into the window.
+    mock_gateway(aioclient_mock, alerts=[*window[1:], alert("sos", 900)])
+    await _poll(hass, entry)
+
+    assert events == []
+
+
+async def test_seen_alerts_stay_bounded(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> None:
+    mock_gateway(aioclient_mock)
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+
+    created: list[dict[str, Any]] = []
+    for poll in range(30):
+        created = [alert("lowBattery", 10_000 + poll * 10 + i) for i in range(10, 0, -1)] + created
+        mock_gateway(aioclient_mock, alerts=created[:ALARM_FETCH_COUNT])
+        await _poll(hass, entry)
+
+    seen = hass.data[DATA_SEEN_ALARM_KEYS][DID]
+    assert len(events) == 300
+    assert len(seen._ids) == SEEN_ALARM_KEYS_MAX
+    # Forgotten long ago, listed again: still not new.
+    mock_gateway(aioclient_mock, alerts=[*created[:ALARM_FETCH_COUNT - 1], created[-1]])
+    await _poll(hass, entry)
+    assert len(events) == 300
+
+
+@pytest.mark.parametrize("answer", ["<html>Maintenance</html>", {"error": "busy"}], ids=["not JSON", "no items"])
+async def test_unexpected_alerts_answer_does_not_replay_old_alerts(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, answer: Any
+) -> None:
+    old = [alert("sos", 1_000), alert("geofenceOut", 2_000)]
+    # The first poll after a restart gets a maintenance page or an envelope without items.
+    mock_gateway(aioclient_mock, alerts=answer)
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+
+    mock_gateway(aioclient_mock, alerts=old)
+    await _poll(hass, entry)
+    mock_gateway(aioclient_mock, alerts=[*old, alert("lowBattery", 3_000)])
+    await _poll(hass, entry)
+
+    assert [event.data["type"] for event in events] == ["low_battery"]
+
+
+async def test_unexpected_contacts_answer_keeps_the_counts(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock)
+    entry = await _setup(hass)
+    client = entry.runtime_data.client
+    # The counts are due to be read again.
+    client._lists = {did: (read_at - LISTS_REFRESH_INTERVAL, *counts) for did, (read_at, *counts) in client._lists.items()}
+
+    mock_gateway(aioclient_mock, contact_lists={"error": "busy"})
+    await _poll(hass, entry)
+
+    assert entry.runtime_data.coordinator.data[DID].sos_contacts == 2
+    assert entry.runtime_data.coordinator.data[DID].safe_zones == 1
+
+
+async def test_buttons_follow_the_commands_the_watch_accepts(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock, commands=[])
+    entry = await _setup(hass)
+
+    assert _state(hass, "button", "request_location").state == "unavailable"
+    assert _state(hass, "button", "take_photo") is None
+
+    mock_gateway(aioclient_mock, commands=["POSITION_REQUEST"])
+    await _poll(hass, entry)
+
+    assert _state(hass, "button", "request_location").state != "unavailable"
+    assert _state(hass, "button", "find_watch").state == "unavailable"
+
+
+async def test_alert_with_a_decimal_creation_time_fires(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock)
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+
+    mock_gateway(aioclient_mock, alerts=[{"type": "sos", "createdAt": 2000.0, "reportedAt": 2000.0}])
+    await _poll(hass, entry)
+
+    assert [(event.data["type"], event.data["alarm_id"]) for event in events] == [("sos", 2000)]
+
+
+async def test_alert_older_than_those_listed_at_startup_does_not_fire(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    # Fewer alerts than a full window: the server may still hold older ones, e.g. unparseable ones.
+    listed = [alert("geofenceIn", 3_000), alert("geofenceOut", 2_000), alert("lowBattery", 1_000)]
+    mock_gateway(aioclient_mock, alerts=listed)
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+
+    mock_gateway(aioclient_mock, alerts=[*listed, alert("sos", 500)])
+    await _poll(hass, entry)
+
+    assert events == []
+
+
+async def test_identical_alerts_of_the_same_millisecond_all_fire(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock)
+    entry = await _setup(hass)
+    events = async_capture_events(hass, EVENT_ALARM)
+
+    # Leaving two safe zones at once: same type, same millisecond, the second listed a poll later.
+    mock_gateway(aioclient_mock, alerts=[alert("geofenceOut", 2_000)])
+    await _poll(hass, entry)
+    mock_gateway(aioclient_mock, alerts=[alert("geofenceOut", 2_000), alert("geofenceOut", 2_000)])
+    await _poll(hass, entry)
+    await _poll(hass, entry)
+
+    assert [event.data["type"] for event in events] == ["geofence_exit", "geofence_exit"]
+
+
+async def test_failing_safe_zones_keep_the_contacts_count_and_wait(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock, geofences_status=500)
+    entry = await _setup(hass)
+
+    data = entry.runtime_data.coordinator.data[DID]
+    assert (data.sos_contacts, data.safe_zones) == (2, None)
+    # Tried again after LISTS_REFRESH_INTERVAL, not at every poll.
+    mock_gateway(aioclient_mock, geofences_status=500)
+    await _poll(hass, entry)
+    assert not [call for call in aioclient_mock.mock_calls if "/contact-lists" in str(call[1]) or "/geofences" in str(call[1])]
+
+
+async def test_command_refused_for_the_watch_does_not_ask_to_log_in(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock, commands=["FIND_DEVICE"])
+    await _setup(hass)
+    mock_gateway(aioclient_mock, commands=["FIND_DEVICE"], commands_status=403)
+
+    entity_id = _state(hass, "button", "find_watch").entity_id
+    # A failed command, not ConfigEntryAuthFailed.
+    with pytest.raises(UpdateFailed):
+        await hass.services.async_call("button", "press", {"entity_id": entity_id}, blocking=True)
+
+    # The device list proved the session: no token rotation for one watch's rights.
+    assert _refresh_calls(aioclient_mock) == []
+
+
+async def test_offline_notification_goes_once_the_watch_is_back(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock, commands=["FIND_DEVICE"], disconnected=True)
+    entry = await _setup(hass)
+    notifications = persistent_notification._async_get_or_create_notifications(hass)
+
+    entity_id = _state(hass, "button", "find_watch").entity_id
+    await hass.services.async_call("button", "press", {"entity_id": entity_id}, blocking=True)
+    assert f"{DOMAIN}_{DID}_offline" in notifications
+    assert not [call for call in aioclient_mock.mock_calls if call[1].path.endswith("/commands")]
+
+    mock_gateway(aioclient_mock, commands=["FIND_DEVICE"], disconnected=False)
+    await _poll(hass, entry)
+
+    assert f"{DOMAIN}_{DID}_offline" not in notifications
+
+
 def _refresh_calls(aioclient_mock: AiohttpClientMocker) -> list:
     return [call for call in aioclient_mock.mock_calls if call[1].path.endswith("/auth/refresh")]
 
@@ -255,20 +561,30 @@ async def test_refresh_in_progress_finishes_after_close(
     assert stored == ["rotated"]
 
 
-def _mock_login(aioclient_mock: AiohttpClientMocker, code_status: int) -> None:
-    aioclient_mock.post(
-        f"{API_BASE}/auth/login",
-        json={"token": "twofa", "availableMethods": [{"methodType": "EMAIL", "isDefault": True}]},
-    )
+def mock_login(aioclient_mock: AiohttpClientMocker, *, login_status: int = 200, code_status: int = 200) -> None:
+    """The password step, the emailed code request and the code step of a Connect login."""
+    if login_status == 200:
+        aioclient_mock.post(
+            f"{API_BASE}/auth/login",
+            json={"token": "twofa", "availableMethods": [{"methodType": "EMAIL", "isDefault": True}]},
+        )
+    else:
+        aioclient_mock.post(f"{API_BASE}/auth/login", status=login_status, text='{"error": {}}')
     aioclient_mock.post(f"{API_BASE}/auth/2fa/request-code", text="OK")
-    aioclient_mock.post(f"{API_BASE}/auth/twofa/login", status=code_status, text='{"error": {}}')
+    if code_status == 200:
+        aioclient_mock.post(
+            f"{API_BASE}/auth/twofa/login",
+            json={"accessToken": "access", "refreshToken": "from-login", "expiresIn": 900},
+        )
+    else:
+        aioclient_mock.post(f"{API_BASE}/auth/twofa/login", status=code_status, text='{"error": {}}')
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 410, 422])
 async def test_rejected_login_code_is_an_invalid_code(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, status: int
 ) -> None:
-    _mock_login(aioclient_mock, status)
+    mock_login(aioclient_mock, code_status=status)
     client = SaveFamilyConnectClient(async_get_clientsession(hass), email="parent@example.com")
     await client.async_start_login("password")
 
@@ -280,7 +596,7 @@ async def test_rejected_login_code_is_an_invalid_code(
 async def test_login_code_failing_on_the_server_side_is_not_an_invalid_code(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, status: int
 ) -> None:
-    _mock_login(aioclient_mock, status)
+    mock_login(aioclient_mock, code_status=status)
     client = SaveFamilyConnectClient(async_get_clientsession(hass), email="parent@example.com")
     await client.async_start_login("password")
 

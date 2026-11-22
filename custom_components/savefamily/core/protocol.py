@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Container, Sequence
+from collections.abc import Container, Hashable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -58,6 +58,9 @@ ALARM_TYPES: dict[int, str] = {
     10: "mode_change",
 }
 ALARM_TYPE_OTHER = "other"
+# Alert types only SaveFamily Connect reports.
+ALARM_TYPE_DISCONNECT = "disconnect"
+ALARM_TYPE_RECONNECT = "reconnect"
 ALARM_FETCH_COUNT = 20
 
 # WorkModeActivity upload intervals, in seconds; Setting.DEFAULT_UPINTERVAL is 600.
@@ -196,6 +199,8 @@ class SaveFamilyWatch:
     config: str = ""
     is_esim: str = ""
     watch_type: str = ""
+    # Connect only: command names the watch advertises in its capabilities.
+    supported_commands: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:
@@ -210,8 +215,6 @@ class SaveFamilyWatchState:
     battery: int | None = None
     step_count: int | None = None
     last_fix: datetime | None = None
-    # When the watch last reached the server, if the backend reports it (Connect only).
-    last_connection: datetime | None = None
     address: str | None = None
     speed: float | None = None
     direction: float | None = None
@@ -222,6 +225,15 @@ class SaveFamilyWatchState:
     last_poll_message: str = ""
     signal: int | None = None
     new_alarms: tuple[SaveFamilyAlarm, ...] = ()
+    # Reported by the server on Connect only; None on Classic.
+    connected: bool | None = None
+    battery_low: bool | None = None
+    in_safe_zone: bool | None = None
+    last_connection: datetime | None = None
+    reporting_interval: int | None = None
+    sound_mode: str | None = None
+    sos_contacts: int | None = None
+    safe_zones: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +245,9 @@ class SaveFamilyAlarm:
     type_code: int | None
     message: str
     created: datetime | None
+    # Identity of an alarm whose id is not unique (Connect: creation time, type and rank among
+    # identical alerts). None when the id itself is unique and increasing (Classic row ids).
+    key: Hashable | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -258,6 +273,8 @@ class SaveFamilyClient(Protocol):
     async def async_send_command(
         self, did: str, command: str, *params: str, with_model: bool = False
     ) -> Any: ...
+
+    def supports_command(self, did: str, command: str) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)

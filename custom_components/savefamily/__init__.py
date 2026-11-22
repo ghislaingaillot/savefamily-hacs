@@ -73,11 +73,13 @@ PLATFORMS = (
     "event",
     "image",
 )
-# Connect has no Classic settings, commands or photo wall (yet).
+# Connect has no Classic settings, work mode or photo wall (yet).
 CONNECT_PLATFORMS = (
     "device_tracker",
     "sensor",
     "binary_sensor",
+    "event",
+    "button",
 )
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -226,8 +228,10 @@ async def _async_setup_connect_entry(hass: HomeAssistant, entry: SaveFamilyConfi
         await client.async_wait_for_token_refresh()
 
     # Shutdown cancels the polls: let a token rotation already sent to the server be stored.
-    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_wait_for_token_refresh))
-    coordinator = SaveFamilyDataUpdateCoordinator(hass, client)
+    # Not async_listen_once: it removes itself when it fires, and removing it again on an unload
+    # after shutdown logs "Unable to remove unknown job listener".
+    entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _async_wait_for_token_refresh))
+    coordinator = SaveFamilyDataUpdateCoordinator(hass, client, keyed_alarms=True)
     # Another entry (second parent account) may then take over the watches of this one.
     entry.async_on_unload(coordinator.async_release_watches)
     await coordinator.async_config_entry_first_refresh()
