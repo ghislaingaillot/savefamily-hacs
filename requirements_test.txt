@@ -1,4 +1,8 @@
 # Home Assistant 2024.5.0, the minimum version in hacs.json.
+# Install with uv, which applies overrides_test.txt (plain pip cannot override a pinned dependency):
+#   uv pip install -r requirements_test.txt --override overrides_test.txt
 pytest-homeassistant-custom-component==0.13.120
 # pycares 5 starts a thread that the Home Assistant test plugin of 2024.5 reports as lingering.
 pycares==4.4.0
+# josepy 2 removed what acme, used by hass-nabucasa in Home Assistant 2024.5, imports.
+josepy<2
