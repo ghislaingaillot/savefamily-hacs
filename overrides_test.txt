@@ -1,0 +1,3 @@
+# pytest-homeassistant-custom-component 0.13.120 pins mypy-dev==1.10.0a3, which is no longer on
+# PyPI. The tests do not use mypy: take the closest release that is still published.
+mypy-dev==1.10.0b1
