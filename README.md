@@ -225,11 +225,9 @@ data:
 
 ## Dashboard example
 
-Here is an example card for a Lovelace dashboard:
-
 ![Dashboard card example](docs/images/dashboard-card.png)
 
-The card shows the battery level, the time since the last GPS update, and the current location zone — along with the child's profile picture.
+A ready-to-paste section for a Sections view: status of the watch (location, battery, network, location rate, steps, Do Not Disturb, safe zones, last alert), buttons for the commands and the latest photo. It works with Classic and Connect watches and needs [button-card](https://github.com/custom-cards/button-card). The YAML and the setup steps are in [docs/DASHBOARD.md](docs/DASHBOARD.md).
 
 ---
 
@@ -519,11 +517,9 @@ data:
 
 ## Exemple de carte dashboard
 
-Voici un exemple de carte pour un tableau de bord Lovelace :
+![Exemple de carte dashboard](docs/images/dashboard-card-fr.png)
 
-![Exemple de carte dashboard](docs/images/dashboard-card.png)
-
-La carte affiche le niveau de batterie, le temps écoulé depuis la dernière position GPS et la zone de localisation actuelle — ainsi que la photo de profil de l'enfant.
+Une section prête à coller pour une vue en sections : état de la montre (position, batterie, réseau, fréquence de localisation, pas, Ne pas déranger, zones de sécurité, dernière alerte), boutons des commandes et dernière photo. Elle fonctionne avec les montres Classic et Connect et nécessite [button-card](https://github.com/custom-cards/button-card). Le YAML et la mise en place sont dans [docs/DASHBOARD.md](docs/DASHBOARD.md#exemple-de-tableau-de-bord).
 
 ---
 
