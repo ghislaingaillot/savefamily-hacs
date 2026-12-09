@@ -49,7 +49,7 @@ These endpoints come from the source maps that the web portal publishes next to 
 - `GET /devices/{id}/contact-lists`: lists `{type, contacts: [{name, phone}]}`; `type` is `white` (allowed callers), `secondary` or `emergency` (the SOS numbers).
 - `GET /devices/identificator/{identificator}/do-not-disturbs`: `{item: {periods: [{start, end, week, enabled}]}}`; `week` is a 7-character bitmap starting on **Monday** (Classic starts on Sunday); times may drop the leading zero (`8:15`). Written with `PUT` and `{periods}`.
 - `GET /devices/identificator/{identificator}/photos`: photos `{id, fileId, fileName, contentType, imgType, createdAt}`; `/photos/files` returns the same with the image embedded in `file.file`, a serialized Node Buffer `{type: "Buffer", data: [...]}`.
-- `POST /commands` with `{device: <identificator>, command, data}` sends a command. The integration uses `POSITION_REQUEST`, `FIND_DEVICE`, `REQUEST_PHOTO`, `RESTART`, `SHUTDOWN`, and `SPY_CALL` or `CALL` with `data: {phone_number}`; the watch must list the command in `capabilities.commands.types`.
+- `POST /commands` with `{device: <identificator>, command, data}` sends a command. The integration uses `POSITION_REQUEST`, `FIND_DEVICE`, `REQUEST_PHOTO`, `RESTART`, `SHUTDOWN`, and `SPY_CALL` or `CALL` with `data: {phone_number}`; the watch must list the command in `capabilities.commands.types`. The gateway answers 403 while the watch is switched off (seen on a real watch: 403, then 200 once it was back on); the integration reports it as an offline watch, not as a session error.
 - Also available, not used yet: `/devices/identificator/{identificator}/steps`, `/heartbeats`, `/oxygens`, `/call-histories`, `/positions`.
 
 ## In the integration
@@ -118,7 +118,7 @@ Ces points d'accès proviennent des source maps que le portail web publie à cô
 - `GET /devices/{id}/contact-lists` : listes `{type, contacts: [{name, phone}]}` ; `type` vaut `white` (appelants autorisés), `secondary` ou `emergency` (les numéros SOS).
 - `GET /devices/identificator/{identificator}/do-not-disturbs` : `{item: {periods: [{start, end, week, enabled}]}}` ; `week` est un masque de 7 caractères qui commence le **lundi** (Classic commence le dimanche) ; les heures peuvent perdre le zéro initial (`8:15`). Modifié par `PUT` avec `{periods}`.
 - `GET /devices/identificator/{identificator}/photos` : photos `{id, fileId, fileName, contentType, imgType, createdAt}` ; `/photos/files` renvoie la même chose avec l'image intégrée dans `file.file`, un Buffer Node sérialisé `{type: "Buffer", data: [...]}`.
-- `POST /commands` avec `{device: <identificator>, command, data}` envoie une commande. L'intégration utilise `POSITION_REQUEST`, `FIND_DEVICE`, `REQUEST_PHOTO`, `RESTART`, `SHUTDOWN`, et `SPY_CALL` ou `CALL` avec `data: {phone_number}` ; la montre doit lister la commande dans `capabilities.commands.types`.
+- `POST /commands` avec `{device: <identificator>, command, data}` envoie une commande. L'intégration utilise `POSITION_REQUEST`, `FIND_DEVICE`, `REQUEST_PHOTO`, `RESTART`, `SHUTDOWN`, et `SPY_CALL` ou `CALL` avec `data: {phone_number}` ; la montre doit lister la commande dans `capabilities.commands.types`. La passerelle répond 403 tant que la montre est éteinte (constaté sur une vraie montre : 403, puis 200 une fois rallumée) ; l'intégration le signale comme une montre hors ligne, pas comme une erreur de session.
 - Aussi disponibles, pas encore utilisés : `/devices/identificator/{identificator}/steps`, `/heartbeats`, `/oxygens`, `/call-histories`, `/positions`.
 
 ## Dans l'intégration

@@ -75,6 +75,10 @@ class SaveFamilyConnectCodeError(SaveFamilyAuthError):
     """The emailed login code was rejected."""
 
 
+class SaveFamilyConnectForbiddenError(SaveFamilyAuthError):
+    """HTTP 403: the session may not do this (an auth error for the session-wide calls)."""
+
+
 class SaveFamilyConnectClient:
     """Connect client exposing the same surface the coordinator uses for Classic."""
 
@@ -348,9 +352,17 @@ class SaveFamilyConnectClient:
             if not params:
                 raise SaveFamilyError("call back needs a phone number")
             data["phone_number"] = params[0]
-        await self._authed(
-            "POST", "/commands", json={"device": did, "command": name, "data": data}, bare_ok=True
-        )
+        try:
+            await self._authed(
+                "POST", "/commands", json={"device": did, "command": name, "data": data}, bare_ok=True
+            )
+        except SaveFamilyConnectForbiddenError as exc:
+            # The session is fine (the device list just worked). Seen on a real watch: the gateway
+            # answers 403 while the watch is switched off, and 200 once it is back on.
+            raise SaveFamilyError(
+                f"SaveFamily Connect refused {name} for {watch.name} (HTTP 403): the watch is "
+                "probably switched off or out of network. Try again once it is back online."
+            ) from exc
 
     async def async_find_settings(self, did: str) -> SaveFamilySettings:
         """Location interval, emergency (SOS) contacts and Do Not Disturb periods."""
@@ -508,8 +520,10 @@ class SaveFamilyConnectClient:
             raise SaveFamilyConnectionError(f"{method} {path}: {exc}") from exc
 
         _LOGGER.debug("Connect %s %s -> %s", method, path, status)
-        if status in (401, 403):
-            raise SaveFamilyAuthError(f"{method} {path}: HTTP {status} {_error_message(text)}")
+        if status == 403:
+            raise SaveFamilyConnectForbiddenError(f"{method} {path}: HTTP 403 {_error_message(text)}")
+        if status == 401:
+            raise SaveFamilyAuthError(f"{method} {path}: HTTP 401 {_error_message(text)}")
         if status >= 400:
             raise SaveFamilyHTTPError(status, f"{method} {path}: {_error_message(text)}")
         try:

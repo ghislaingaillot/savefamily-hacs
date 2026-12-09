@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
@@ -56,6 +57,7 @@ def mock_gateway(
     geofences: list[dict[str, Any]] = (),
     photos: list[dict[str, Any]] = (),
     photo_files: list[dict[str, Any]] = (),
+    commands_status: int = 200,
 ) -> None:
     """A Connect account with one watch, as the gateway answers it."""
     device = {"id": DEVICE_ID, "identificator": DID, "battery": 76, "type": "watch", "settings": {"frequency": 120}}
@@ -93,7 +95,10 @@ def mock_gateway(
     # /photos/files is registered first: a matcher only compares the path.
     aioclient_mock.get(f"{API_BASE}/devices/identificator/{DID}/photos/files", json={"items": list(photo_files)})
     aioclient_mock.get(f"{API_BASE}/devices/identificator/{DID}/photos", json={"items": list(photos)})
-    aioclient_mock.post(f"{API_BASE}/commands", text="OK")
+    if commands_status == 200:
+        aioclient_mock.post(f"{API_BASE}/commands", text="OK")
+    else:
+        aioclient_mock.post(f"{API_BASE}/commands", status=commands_status, text='{"error": {}}')
 
 
 def make_connect_entry() -> MockConfigEntry:
@@ -468,3 +473,19 @@ async def test_latest_photo(hass: HomeAssistant, aioclient_mock: AiohttpClientMo
     assert response.status == 200
     assert response.content_type == "image/png"
     assert await response.read() == b"\x89PNG-bytes"
+
+
+async def test_forbidden_command_is_an_action_error_not_a_reauth(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    mock_gateway(aioclient_mock, capabilities=CAPABILITIES, commands_status=403)
+    entry = await _setup(hass)
+
+    with pytest.raises(HomeAssistantError, match="refused FIND_DEVICE"):
+        await hass.services.async_call(
+            "button", "press", {"entity_id": _state(hass, "button", "find_watch").entity_id}, blocking=True
+        )
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert not hass.config_entries.flow.async_progress()
