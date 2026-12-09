@@ -73,11 +73,14 @@ PLATFORMS = (
     "event",
     "image",
 )
-# Connect has no Classic settings, commands or photo wall (yet).
+# Connect has no work mode select (the location interval is not written through the API yet).
 CONNECT_PLATFORMS = (
     "device_tracker",
     "sensor",
+    "button",
     "binary_sensor",
+    "event",
+    "image",
 )
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -113,15 +116,18 @@ GET_POSITION_HISTORY_SCHEMA = vol.Schema(
 class SaveFamilyRuntimeData:
     client: SaveFamilyApiClient | SaveFamilyConnectClient
     coordinator: SaveFamilyDataUpdateCoordinator
-    # None for Connect entries, which have no Classic settings.
     settings_coordinator: SaveFamilySettingsCoordinator | None
+
+    @property
+    def is_connect(self) -> bool:
+        from .connect.client import SaveFamilyConnectClient
+
+        return isinstance(self.client, SaveFamilyConnectClient)
 
     @property
     def classic(self) -> tuple[SaveFamilyApiClient, SaveFamilySettingsCoordinator]:
         """Client and settings of a Classic entry, for the Classic-only actions."""
-        from .core.async_client import SaveFamilyApiClient
-
-        if not isinstance(self.client, SaveFamilyApiClient) or self.settings_coordinator is None:
+        if self.is_connect or self.settings_coordinator is None:
             raise HomeAssistantError("This action is not supported on SaveFamily Connect yet")
         return self.client, self.settings_coordinator
 
@@ -206,7 +212,7 @@ async def _async_setup_connect_entry(hass: HomeAssistant, entry: SaveFamilyConfi
     from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
     from .connect.client import SaveFamilyConnectClient
-    from .coordinator import SaveFamilyDataUpdateCoordinator
+    from .coordinator import SaveFamilyDataUpdateCoordinator, SaveFamilySettingsCoordinator
 
     @callback
     def _async_store_refresh_token(token: str) -> None:
@@ -232,11 +238,15 @@ async def _async_setup_connect_entry(hass: HomeAssistant, entry: SaveFamilyConfi
     entry.async_on_unload(coordinator.async_release_watches)
     await coordinator.async_config_entry_first_refresh()
 
-    _async_track_devices(hass, entry, coordinator, None)
+    # Settings, safe zones and photos: failures must not block location setup.
+    settings_coordinator = SaveFamilySettingsCoordinator(hass, client, coordinator)
+    await settings_coordinator.async_refresh()
+
+    _async_track_devices(hass, entry, coordinator, settings_coordinator)
     entry.runtime_data = SaveFamilyRuntimeData(
         client=client,
         coordinator=coordinator,
-        settings_coordinator=None,
+        settings_coordinator=settings_coordinator,
     )
     # No reload-on-update listener: every token rotation updates the entry data.
     await hass.config_entries.async_forward_entry_setups(entry, CONNECT_PLATFORMS)
@@ -375,11 +385,13 @@ def _async_resolve_watches(
     hass: HomeAssistant,
     call: ServiceCall,
     predicate: Callable[[SaveFamilyWatchState], bool] = lambda state: True,
+    *,
+    connect: bool = False,
 ) -> list[tuple[str, SaveFamilyRuntimeData]]:
-    """Map a service target to (did, runtime data) of loaded Classic watches matching predicate.
+    """Map a service target to (did, runtime data) of loaded watches matching predicate.
 
-    The actions are Classic-only for now. A Connect watch found through an area, floor or label is
-    skipped; one named in the target, or a target with no Classic watch, raises.
+    Unless connect is set, the action is Classic-only: a Connect watch found through an area,
+    floor or label is skipped; one named in the target, or a target with no Classic watch, raises.
     """
     candidates: dict[str, tuple[SaveFamilyRuntimeData, SaveFamilyWatchState]] = {
         did: (entry.runtime_data, state)
@@ -408,11 +420,11 @@ def _async_resolve_watches(
         }
 
     watches = sorted(_watches(entity_ids | device_ids))
-    connect = {did for did in watches if candidates[did][0].settings_coordinator is None}
-    if connect:
-        if connect == set(watches) or not connect.isdisjoint(_watches(explicit_ids)):
+    connect_watches = set() if connect else {did for did in watches if candidates[did][0].is_connect}
+    if connect_watches:
+        if connect_watches == set(watches) or not connect_watches.isdisjoint(_watches(explicit_ids)):
             raise HomeAssistantError("This action is not supported on SaveFamily Connect yet")
-        watches = [did for did in watches if did not in connect]
+        watches = [did for did in watches if did not in connect_watches]
     matches = []
     for did in watches:
         runtime, state = candidates[did]
@@ -468,7 +480,7 @@ async def _async_handle_call_back(hass: HomeAssistant, call: ServiceCall) -> Non
     except ValueError as exc:
         raise HomeAssistantError(str(exc)) from exc
 
-    watches = _async_resolve_watches(hass, call)
+    watches = _async_resolve_watches(hass, call, connect=True)
     if not watches:
         raise HomeAssistantError("No SaveFamily watch matched the target")
 

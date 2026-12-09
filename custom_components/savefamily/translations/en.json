@@ -145,6 +145,11 @@
               "home_school_departure": "Left home/school",
               "auth_code": "Authorization code",
               "mode_change": "Mode change",
+              "disconnected": "Disconnected",
+              "reconnected": "Reconnected",
+              "standstill": "No movement",
+              "abnormal_heart_rate": "Abnormal heart rate",
+              "movement": "Movement detected",
               "other": "Other"
             }
           }

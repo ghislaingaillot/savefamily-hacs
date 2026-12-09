@@ -14,6 +14,7 @@ from .const import TAKE_PHOTO_REFRESH_DELAY
 from .core.protocol import (
     COMMAND_FIND_WATCH,
     COMMAND_POWER_OFF,
+    COMMAND_REQUEST_LOCATION,
     COMMAND_RESTART,
     COMMAND_TAKE_PHOTO,
     SaveFamilyError,
@@ -80,8 +81,16 @@ async def async_setup_entry(
         new_entities = []
         for did in coordinator.data:
             if did not in entities_by_did:
-                es: list[ButtonEntity] = [SaveFamilyRequestLocationButton(coordinator, did)]
-                es.extend(SaveFamilyCommandButton(coordinator, did, entry, description) for description in COMMAND_BUTTONS)
+                # A Connect watch lists the commands it accepts; Classic watches get them all.
+                watch = coordinator.data[did].watch
+                es: list[ButtonEntity] = []
+                if watch.supports_command(COMMAND_REQUEST_LOCATION):
+                    es.append(SaveFamilyRequestLocationButton(coordinator, did))
+                es.extend(
+                    SaveFamilyCommandButton(coordinator, did, entry, description)
+                    for description in COMMAND_BUTTONS
+                    if watch.supports_command(description.command)
+                )
                 entities_by_did[did] = es
                 new_entities.extend(es)
         if new_entities:
@@ -107,7 +116,7 @@ class SaveFamilyRequestLocationButton(SaveFamilyEntity, ButtonEntity):
 
 
 class SaveFamilyCommandButton(SaveFamilyEntity, ButtonEntity):
-    """Send one v2_sendOrder command to the watch."""
+    """Send one command to the watch (v2_sendOrder on Classic, POST /commands on Connect)."""
 
     entity_description: SaveFamilyCommandButtonDescription
 

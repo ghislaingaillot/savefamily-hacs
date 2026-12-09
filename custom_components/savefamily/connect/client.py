@@ -10,22 +10,37 @@ Assistant keeps polling. See docs/CONNECT.md.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
 import time
 from collections.abc import Callable, Container
 from dataclasses import replace
 from datetime import UTC, datetime
+from json import dumps as json_dumps
 from json import loads as json_loads
 from typing import Any
+from urllib.parse import quote, urlencode
 
 import aiohttp
 
 from ..core.protocol import (
+    ALARM_FETCH_COUNT,
+    ALARM_TYPE_OTHER,
+    COMMAND_CALL_BACK,
+    CONNECT_ALERT_TYPES,
+    CONNECT_COMMANDS,
+    CONNECT_FEATURE_DND,
+    DndPeriod,
+    PhotoWallItem,
+    SafeZone,
+    SaveFamilyAlarm,
     SaveFamilyAuthError,
     SaveFamilyConnectionError,
     SaveFamilyError,
     SaveFamilyHTTPError,
     SaveFamilyResponseError,
+    SaveFamilySettings,
     SaveFamilyWatch,
     SaveFamilyWatchState,
     coerce_accuracy,
@@ -51,6 +66,8 @@ _TRANSIENT_CLIENT_ERRORS = (408, 429)
 MAX_DEVICE_PAGES = 20
 # Position fields that identify nearby Wi-Fi networks; never kept in entity state.
 _PRIVATE_POSITION_KEYS = ("networks", "message", "address")
+# The contact list whose numbers the watch calls on SOS.
+CONTACT_LIST_EMERGENCY = "emergency"
 
 
 class SaveFamilyConnectCodeError(SaveFamilyAuthError):
@@ -79,6 +96,8 @@ class SaveFamilyConnectClient:
         self._lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[None] | None = None
         self._closed = False
+        # did -> device of the last device list: its UUID, settings and capabilities.
+        self._devices: dict[str, dict[str, Any]] = {}
 
     @property
     def refresh_token(self) -> str | None:
@@ -216,6 +235,7 @@ class SaveFamilyConnectClient:
             if not isinstance(device, dict) or not device.get("id"):
                 continue
             watch = _watch_from_device(device)
+            self._devices[watch.did] = device
             if watch.did in skip:
                 states[watch.did] = SaveFamilyWatchState(watch=watch)
                 continue
@@ -249,14 +269,172 @@ class SaveFamilyConnectClient:
                 return items
             page += 1
 
-    async def async_find_alarms(self, did: str) -> list:
-        """Connect alarms are not mapped yet."""
-        return []
+    def _device(self, did: str) -> dict[str, Any]:
+        """The watch as the last device list described it."""
+        if (device := self._devices.get(did)) is None:
+            raise SaveFamilyError(f"watch {did} is not on this SaveFamily Connect account")
+        return device
+
+    async def async_find_alarms(self, did: str) -> list[SaveFamilyAlarm]:
+        """Latest alerts of the watch, oldest first.
+
+        Connect alert ids are UUIDs; the creation time (epoch ms) serves as the increasing id the
+        coordinator compares.
+        """
+        data = await self._authed(
+            "GET",
+            f"/devices/identificator/{quote(did)}/alerts"
+            + _criteria(page_size=ALARM_FETCH_COUNT, order_by="createdAt"),
+        )
+        alarms = []
+        for item in _items(data):
+            created = coerce_int(item.get("createdAt"))
+            if created is None or created <= 0:
+                continue
+            alert_type = str(item.get("type") or "")
+            geofence = item.get("geofenceAlert")
+            message = str(geofence.get("name") or "") if isinstance(geofence, dict) else ""
+            alarms.append(
+                SaveFamilyAlarm(
+                    id=created,
+                    type=CONNECT_ALERT_TYPES.get(alert_type, ALARM_TYPE_OTHER),
+                    type_code=None,
+                    message=message or alert_type,
+                    created=_timestamp(created),
+                )
+            )
+        return sorted(alarms, key=lambda alarm: alarm.id)
 
     async def async_send_command(
         self, did: str, command: str, *params: str, with_model: bool = False
     ) -> None:
-        raise SaveFamilyError("Watch commands are not supported on SaveFamily Connect yet")
+        """Send the Connect command matching a Classic command code (POST /commands)."""
+        watch = _watch_from_device(self._device(did))
+        candidates = CONNECT_COMMANDS.get(command, ())
+        name = next(
+            (name for name in candidates if watch.commands is None or name in watch.commands), None
+        )
+        if name is None:
+            raise SaveFamilyError(
+                f"{watch.name} does not support this command on SaveFamily Connect"
+                if candidates
+                else "This command is not supported on SaveFamily Connect yet"
+            )
+        data: dict[str, Any] = {}
+        if command == COMMAND_CALL_BACK:
+            if not params:
+                raise SaveFamilyError("call back needs a phone number")
+            data["phone_number"] = params[0]
+        await self._authed(
+            "POST", "/commands", json={"device": did, "command": name, "data": data}, bare_ok=True
+        )
+
+    async def async_find_settings(self, did: str) -> SaveFamilySettings:
+        """Location interval, emergency (SOS) contacts and Do Not Disturb periods."""
+        device = self._device(did)
+        settings = device.get("settings") if isinstance(device.get("settings"), dict) else {}
+        lists = await self._authed(
+            "GET", f"/devices/{quote(str(device['id']))}/contact-lists" + _criteria(page_size=50)
+        )
+        sos_numbers = tuple(
+            str(contact.get("phone") or "").strip()
+            for contact_list in _items(lists)
+            if contact_list.get("type") == CONTACT_LIST_EMERGENCY
+            for contact in contact_list.get("contacts") or []
+            if isinstance(contact, dict) and str(contact.get("phone") or "").strip()
+        )
+        dnd_periods = None
+        if CONNECT_FEATURE_DND in _features(device):
+            dnd_periods = await self._async_find_dnd_periods(did)
+        return SaveFamilySettings(
+            setting_id=str(device["id"]),
+            upinterval=coerce_int(settings.get("frequency")),
+            sos_numbers=sos_numbers,
+            center_number="",
+            dnd_periods=dnd_periods,
+        )
+
+    async def _async_find_dnd_periods(self, did: str) -> list[DndPeriod] | None:
+        try:
+            data = await self._authed("GET", f"/devices/identificator/{quote(did)}/do-not-disturbs")
+        except SaveFamilyHTTPError as exc:
+            if exc.status == 404:
+                # Never configured.
+                return []
+            raise
+        item = data.get("item")
+        if not isinstance(item, dict):
+            return []
+        periods = []
+        for period in item.get("periods") or []:
+            if not isinstance(period, dict) or period.get("enabled") is False:
+                continue
+            try:
+                periods.append(
+                    DndPeriod.from_connect(
+                        str(period.get("start") or "")[:5],
+                        str(period.get("end") or "")[:5],
+                        str(period.get("week") or ""),
+                    )
+                )
+            except ValueError as exc:
+                # A schedule read only in part would look complete: report it as unknown.
+                _LOGGER.debug("Unreadable Do Not Disturb period of %s: %s (%s)", did, period, exc)
+                return None
+        return periods
+
+    async def async_find_safe_zones(self, did: str) -> list[SafeZone]:
+        device = self._device(did)
+        data = await self._authed(
+            "GET", f"/devices/{quote(str(device['id']))}/geofences" + _criteria(page_size=50)
+        )
+        zones = []
+        for item in _items(data):
+            latitude = coerce_float(item.get("latitude"))
+            longitude = coerce_float(item.get("longitude"))
+            if latitude is None or longitude is None:
+                continue
+            zones.append(
+                SafeZone(
+                    id=str(item.get("id") or ""),
+                    number=None,
+                    name=str(item.get("name") or ""),
+                    latitude=latitude,
+                    longitude=longitude,
+                    radius=coerce_int(item.get("radius")),
+                    enabled=item.get("enable") is not False and item.get("isActive") is not False,
+                )
+            )
+        return zones
+
+    async def async_find_latest_photo(self, did: str) -> PhotoWallItem | None:
+        data = await self._authed(
+            "GET",
+            f"/devices/identificator/{quote(did)}/photos" + _criteria(page_size=1, order_by="createdAt"),
+        )
+        for item in _items(data):
+            if not item.get("id"):
+                continue
+            return PhotoWallItem(
+                id=str(item["id"]),
+                filename=str(item.get("fileName") or item.get("fileId") or ""),
+                created=_timestamp(item.get("createdAt")),
+                content_type=str(item.get("contentType") or "") or None,
+            )
+        return None
+
+    async def async_download_photo(self, did: str, filename: str) -> bytes:
+        """The latest photo of the watch, with its file (`/photos/files` embeds it)."""
+        data = await self._authed(
+            "GET",
+            f"/devices/identificator/{quote(did)}/photos/files"
+            + _criteria(page_size=1, order_by="createdAt"),
+        )
+        for item in _items(data):
+            file = item.get("file")
+            if isinstance(file, dict) and (content := _file_bytes(file.get("file"))) is not None:
+                return content
+        raise SaveFamilyError(f"no photo file for {did}")
 
     async def _authed(
         self, method: str, path: str, *, retry_auth: bool = True, **kwargs: Any
@@ -325,6 +503,59 @@ def _error_message(text: str) -> str:
     return text[:200]
 
 
+def _criteria(*, page_size: int, order_by: str | None = None) -> str:
+    """Query string of a list request, as the portal builds it (orderBy is base64 JSON)."""
+    params: dict[str, str] = {"pageSize": str(page_size)}
+    if order_by is not None:
+        order = json_dumps([{"field": order_by, "sortDirection": "desc"}], separators=(",", ":"))
+        params["orderBy"] = base64.b64encode(order.encode()).decode()
+    return f"?{urlencode(params)}"
+
+
+def _items(data: dict[str, Any]) -> list[dict[str, Any]]:
+    items = data.get("items")
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _features(device: dict[str, Any]) -> frozenset[str]:
+    """Enabled `capabilities` of a device (those given as `{enabled: true, ...}`)."""
+    capabilities = device.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return frozenset()
+    return frozenset(
+        key for key, value in capabilities.items() if isinstance(value, dict) and value.get("enabled") is True
+    )
+
+
+def _commands(device: dict[str, Any]) -> frozenset[str] | None:
+    """Commands the device accepts; None when the device list does not say."""
+    capabilities = device.get("capabilities")
+    commands = capabilities.get("commands") if isinstance(capabilities, dict) else None
+    if not isinstance(commands, dict):
+        return None
+    if commands.get("enabled") is False:
+        return frozenset()
+    types = commands.get("types")
+    return frozenset(str(name) for name in types) if isinstance(types, list) else None
+
+
+def _file_bytes(value: Any) -> bytes | None:
+    """An embedded file: a serialized Node Buffer (`{type: Buffer, data: [...]}`) or base64."""
+    if isinstance(value, dict) and value.get("type") == "Buffer" and isinstance(value.get("data"), list):
+        try:
+            return bytes(value["data"])
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, str) and value:
+        if value.startswith("data:") and "," in value:
+            value = value.split(",", 1)[1]
+        try:
+            return base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError):
+            return None
+    return None
+
+
 def _is_rejection(status: int) -> bool:
     """A client error about the request itself, not a timeout or rate limiting."""
     return 400 <= status < 500 and status not in _TRANSIENT_CLIENT_ERRORS
@@ -349,6 +580,8 @@ def _watch_from_device(device: dict[str, Any]) -> SaveFamilyWatch:
         nickname=str(device.get("carrierName") or ""),
         rolename="",
         watch_type=str(device.get("protocol") or ""),
+        commands=_commands(device),
+        features=_features(device),
     )
 
 

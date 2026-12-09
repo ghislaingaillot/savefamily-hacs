@@ -145,6 +145,11 @@
               "home_school_departure": "Départ maison/école",
               "auth_code": "Code d'autorisation",
               "mode_change": "Changement de mode",
+              "disconnected": "Déconnectée",
+              "reconnected": "Reconnectée",
+              "standstill": "Immobilité",
+              "abnormal_heart_rate": "Fréquence cardiaque anormale",
+              "movement": "Mouvement détecté",
               "other": "Autre"
             }
           }

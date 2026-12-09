@@ -85,7 +85,7 @@ class FakeSaveFamilyClient:
         raise SaveFamilyError("not served by the fake API")
 
     # Settings failures never block location updates.
-    async_find_set_info = _async_not_served
+    async_find_settings = _async_not_served
     async_find_safe_zones = _async_not_served
     async_find_latest_photo = _async_not_served
 

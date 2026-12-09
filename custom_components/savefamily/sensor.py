@@ -9,7 +9,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import SaveFamilyConfigEntry
 from .const import BACKEND_CLASSIC, CONF_BACKEND
-from .core.protocol import supports_dnd_schedule
 from .entity import SaveFamilyEntity, SaveFamilySettingsEntity, async_forget_removed_watches
 
 
@@ -38,13 +37,12 @@ async def async_setup_entry(
                 ]
                 if has_signal:
                     es.append(SaveFamilySignalSensor(coordinator, did))
-                # Settings exist only on Classic, which has a settings coordinator.
                 if settings_coordinator is not None:
                     es += [
                         SaveFamilySosNumbersSensor(settings_coordinator, watch, "sos_numbers"),
                         SaveFamilySafeZonesSensor(settings_coordinator, watch, "safe_zones"),
                     ]
-                    if supports_dnd_schedule(watch.config):
+                    if watch.has_dnd_schedule:
                         es.append(SaveFamilyDndScheduleSensor(settings_coordinator, watch, "dnd_schedule"))
                 entities_by_did[did] = es
                 new_entities.extend(es)

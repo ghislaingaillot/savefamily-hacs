@@ -52,6 +52,7 @@ from .protocol import (
     extract_latest_photo,
     extract_position_history,
     extract_safe_zones,
+    extract_settings,
     hash_password,
     is_login_timeout_response,
     photo_wall_filename,
@@ -415,6 +416,9 @@ class SaveFamilyApiClient:
         response = await self._async_watch_request(did, send)
         self._ensure_status(response, SUCCESS_STATUSES)
         return response
+
+    async def async_find_settings(self, did: str) -> SaveFamilySettings | None:
+        return extract_settings(await self.async_find_set_info(did))
 
     async def async_set_dnd_schedule(self, did: str, periods: Sequence[DndPeriod]) -> dict[str, Any]:
         """Replace the DC == 2 schedule, clearing unused slots."""

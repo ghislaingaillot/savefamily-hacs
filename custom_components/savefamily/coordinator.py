@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -38,10 +38,10 @@ from .core.protocol import (
     SaveFamilyUpgradeRequiredError,
     SaveFamilyWatchSettings,
     SaveFamilyWatchState,
-    extract_settings,
 )
 
 if TYPE_CHECKING:
+    from .connect.client import SaveFamilyConnectClient
     from .core.async_client import SaveFamilyApiClient
     from .core.protocol import SaveFamilyClient
 
@@ -277,9 +277,9 @@ class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinato
             if exc.status == DEVICE_OFFLINE_STATUS:
                 self.async_notify_offline(did, exc.message)
                 return False
-            raise UpdateFailed(str(exc)) from exc
+            raise HomeAssistantError(str(exc)) from exc
         except SaveFamilyError as exc:
-            raise UpdateFailed(str(exc)) from exc
+            raise HomeAssistantError(str(exc)) from exc
 
         persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{did}_offline")
         return True
@@ -300,7 +300,7 @@ class SaveFamilySettingsCoordinator(_DelayedRefreshMixin, DataUpdateCoordinator[
     def __init__(
         self,
         hass: HomeAssistant,
-        client: SaveFamilyApiClient,
+        client: SaveFamilyApiClient | SaveFamilyConnectClient,
         main_coordinator: SaveFamilyDataUpdateCoordinator,
     ) -> None:
         super().__init__(
@@ -322,13 +322,13 @@ class SaveFamilySettingsCoordinator(_DelayedRefreshMixin, DataUpdateCoordinator[
             old = previous.get(did) or SaveFamilyWatchSettings()
             results[did] = SaveFamilyWatchSettings(
                 settings=await self._async_fetch(
-                    did, "v2_findSetInfo", self._async_find_settings, old.settings
+                    did, "settings", self.client.async_find_settings, old.settings
                 ),
                 safe_zones=await self._async_fetch(
-                    did, "v2_new_findRailInfo", self.client.async_find_safe_zones, old.safe_zones
+                    did, "safe zones", self.client.async_find_safe_zones, old.safe_zones
                 ),
                 latest_photo=await self._async_fetch(
-                    did, "v2_findPictrueDoorInfo", self.client.async_find_latest_photo, old.latest_photo
+                    did, "latest photo", self.client.async_find_latest_photo, old.latest_photo
                 ),
             )
         # A watch forgotten while this refresh ran (device removed, taken over) stays forgotten.
@@ -339,9 +339,6 @@ class SaveFamilySettingsCoordinator(_DelayedRefreshMixin, DataUpdateCoordinator[
     def async_forget_watch(self, did: str) -> None:
         if self.data:
             self.data.pop(did, None)
-
-    async def _async_find_settings(self, did: str):
-        return extract_settings(await self.client.async_find_set_info(did))
 
     async def _async_fetch(self, did: str, name: str, fetch, fallback):
         """Keep the previous value on a transient failure of one request."""

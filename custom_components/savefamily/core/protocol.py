@@ -59,6 +59,24 @@ ALARM_TYPES: dict[int, str] = {
 }
 ALARM_TYPE_OTHER = "other"
 ALARM_FETCH_COUNT = 20
+# Alert types of SaveFamily Connect (ALERT_TYPES of the web portal), as event types; the ones
+# Classic also reports keep the Classic name.
+CONNECT_ALERT_TYPES: dict[str, str] = {
+    "sos": "sos",
+    "falldown": "fall",
+    "lowBattery": "low_battery",
+    "geofenceIn": "geofence_enter",
+    "geofenceOut": "geofence_exit",
+    "braceletRemoved": "watch_removed",
+    "disconnect": "disconnected",
+    "reconnect": "reconnected",
+    "standstill": "standstill",
+    "abnormalHeartRate": "abnormal_heart_rate",
+    "movement": "movement",
+}
+ALARM_EVENT_TYPES: list[str] = list(
+    dict.fromkeys([*ALARM_TYPES.values(), *CONNECT_ALERT_TYPES.values(), ALARM_TYPE_OTHER])
+)
 
 # WorkModeActivity upload intervals, in seconds; Setting.DEFAULT_UPINTERVAL is 600.
 WORK_MODES: dict[str, int] = {
@@ -80,6 +98,20 @@ COMMAND_TAKE_PHOTO = "D75"
 COMMAND_CALL_BACK = "D18"
 COMMAND_WORK_MODE = "D1"
 COMMAND_SOS_NUMBERS = "D7"
+
+# Classic command code -> Connect commands that do the same (POST /commands), in order of
+# preference. Call back is SPY_CALL (the watch answers silently) where the watch has it, else CALL.
+CONNECT_COMMANDS: dict[str, tuple[str, ...]] = {
+    COMMAND_REQUEST_LOCATION: ("POSITION_REQUEST",),
+    COMMAND_FIND_WATCH: ("FIND_DEVICE",),
+    COMMAND_TAKE_PHOTO: ("REQUEST_PHOTO",),
+    COMMAND_RESTART: ("RESTART",),
+    COMMAND_POWER_OFF: ("SHUTDOWN",),
+    COMMAND_CALL_BACK: ("SPY_CALL", "CALL"),
+}
+# Connect `capabilities` keys read by the integration.
+CONNECT_FEATURE_DND = "doNotDisturbs"
+CONNECT_FEATURE_CAMERA = "camera"
 _PHONE_NUMBER = re.compile(r"\+?[0-9]{3,20}")
 
 
@@ -196,10 +228,30 @@ class SaveFamilyWatch:
     config: str = ""
     is_esim: str = ""
     watch_type: str = ""
+    # Connect only: the commands and features the watch advertises (`capabilities`). None on
+    # Classic, where every watch gets every command.
+    commands: frozenset[str] | None = None
+    features: frozenset[str] | None = None
 
     @property
     def name(self) -> str:
         return self.nickname or self.did
+
+    def supports_command(self, command: str) -> bool:
+        """Whether the watch accepts this Classic command code (mapped to its Connect command)."""
+        if self.commands is None:
+            return True
+        return any(name in self.commands for name in CONNECT_COMMANDS.get(command, ()))
+
+    @property
+    def has_dnd_schedule(self) -> bool:
+        if self.features is None:
+            return supports_dnd_schedule(self.config)
+        return CONNECT_FEATURE_DND in self.features
+
+    @property
+    def has_camera(self) -> bool:
+        return self.features is None or CONNECT_FEATURE_CAMERA in self.features
 
 
 @dataclass(slots=True)
@@ -284,9 +336,10 @@ class SafeZone:
 
 @dataclass(frozen=True, slots=True)
 class PhotoWallItem:
-    id: int
+    id: int | str
     filename: str
     created: datetime | None
+    content_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,8 +379,8 @@ class DndPeriod:
             raise ValueError("DND times must use HH:mm (00:00 through 23:59)")
         if not self.weekdays <= frozenset(range(7)):
             raise ValueError("weekdays must be 0 (Sunday) through 6 (Saturday)")
-        if self.start >= self.end:
-            raise ValueError("DND start must be before end; overnight periods are not supported")
+        if self.start == self.end:
+            raise ValueError("DND start and end must differ")
         if not self.weekdays:
             raise ValueError("a DND period needs at least one weekday")
 
@@ -358,7 +411,18 @@ class DndPeriod:
         names = {token.strip().lower() for token in days.split(",")}
         if not names <= set(DND_WEEKDAY_NAMES):
             raise ValueError(f"invalid weekdays {days!r}; use sun,mon,tue,wed,thu,fri,sat")
+        if start > end:
+            # Read from Connect, an overnight period is shown; the Classic watch cannot store one.
+            raise ValueError("DND start must be before end; overnight periods are not supported")
         return cls(start, end, frozenset(DND_WEEKDAY_NAMES.index(name) for name in names))
+
+    @classmethod
+    def from_connect(cls, start: str, end: str, week: str) -> DndPeriod:
+        """A Connect period: `week` is a 7-character bitmap that starts on Monday."""
+        if not re.fullmatch(r"[01]{7}", week):
+            raise ValueError(f"invalid Connect week bitmap: {week!r}")
+        # Monday is bit 0 on Connect and weekday 1 here (Sunday is 0).
+        return cls(start, end, frozenset((index + 1) % 7 for index, flag in enumerate(week) if flag == "1"))
 
 
 def extract_dnd_periods(payload: dict[str, Any]) -> list[DndPeriod] | None:

@@ -28,7 +28,7 @@ async def async_setup_entry(
     def _async_handle_update() -> None:
         new_entities = []
         for did, state in coordinator.data.items():
-            if did not in entities_by_did:
+            if did not in entities_by_did and state.watch.has_camera:
                 entity = SaveFamilyLatestPhotoImage(settings_coordinator, state.watch, "latest_photo")
                 entities_by_did[did] = entity
                 new_entities.append(entity)
@@ -48,7 +48,7 @@ class SaveFamilyLatestPhotoImage(SaveFamilySettingsEntity, ImageEntity):
     def __init__(self, coordinator, watch: SaveFamilyWatch, key: str) -> None:
         SaveFamilySettingsEntity.__init__(self, coordinator, watch, key)
         ImageEntity.__init__(self, coordinator.hass)
-        self._photo_id: int | None = None
+        self._photo_id: int | str | None = None
         self._image: bytes | None = None
         self._update_photo()
 
@@ -63,6 +63,7 @@ class SaveFamilyLatestPhotoImage(SaveFamilySettingsEntity, ImageEntity):
         self._photo_id = photo.id
         self._image = None
         self._attr_image_last_updated = photo.created or dt_util.utcnow()
+        self._attr_content_type = photo.content_type or "image/jpeg"
 
     @callback
     def _handle_coordinator_update(self) -> None:
