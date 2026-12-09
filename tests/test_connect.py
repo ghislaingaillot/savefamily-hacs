@@ -50,6 +50,7 @@ def mock_gateway(
     last_connection: int | None = None,
     capabilities: dict[str, Any] | None = None,
     alerts: list[dict[str, Any]] = (),
+    alerts_status: int = 200,
     contact_lists: list[dict[str, Any]] = (),
     dnd: dict[str, Any] | None = None,
     geofences: list[dict[str, Any]] = (),
@@ -78,7 +79,11 @@ def mock_gateway(
         f"{API_BASE}/devices/{DEVICE_ID}/positions/latest",
         json={} if position is None else {"item": position},
     )
-    aioclient_mock.get(f"{API_BASE}/devices/identificator/{DID}/alerts", json={"items": list(alerts)})
+    if alerts_status == 200:
+        aioclient_mock.get(f"{API_BASE}/alerts", json={"items": list(alerts)})
+    else:
+        aioclient_mock.get(f"{API_BASE}/alerts", status=alerts_status, text='{"error": {}}')
+        aioclient_mock.get(f"{API_BASE}/devices/identificator/{DID}/alerts", json={"items": list(alerts)})
     aioclient_mock.get(f"{API_BASE}/devices/{DEVICE_ID}/contact-lists", json={"items": list(contact_lists)})
     if dnd is None:
         aioclient_mock.get(f"{API_BASE}/devices/identificator/{DID}/do-not-disturbs", status=404, text="{}")
@@ -349,12 +354,14 @@ CAPABILITIES = {
 }
 
 
+@pytest.mark.parametrize("alerts_status", [200, 400], ids=["account alerts", "device alerts"])
 async def test_alerts_fire_events_once_and_not_at_startup(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, alerts_status: int
 ) -> None:
     events = async_capture_events(hass, EVENT_ALARM)
     old = {"id": "a1", "deviceIdentificator": DID, "type": "sos", "createdAt": 1_700_000_000_000}
-    mock_gateway(aioclient_mock, alerts=[old])
+    other_watch = {"id": "b1", "deviceIdentificator": "999", "type": "sos", "createdAt": 1_700_000_090_000}
+    mock_gateway(aioclient_mock, alerts=[old], alerts_status=alerts_status)
     entry = await _setup(hass)
 
     geofence = {
@@ -365,7 +372,7 @@ async def test_alerts_fire_events_once_and_not_at_startup(
         "createdAt": 1_700_000_060_000,
     }
     unknown = {"id": "a3", "deviceIdentificator": DID, "type": "somethingNew", "createdAt": 1_700_000_120_000}
-    mock_gateway(aioclient_mock, alerts=[unknown, geofence, old])
+    mock_gateway(aioclient_mock, alerts=[unknown, other_watch, geofence, old], alerts_status=alerts_status)
     for _ in range(2):
         await entry.runtime_data.coordinator.async_refresh()
         await hass.async_block_till_done()
@@ -387,7 +394,7 @@ async def test_settings_safe_zones_and_dnd(hass: HomeAssistant, aioclient_mock: 
         ],
         dnd={
             "periods": [
-                {"start": "08:30", "end": "16:30", "week": "1111100", "enabled": True},
+                {"start": "8:30", "end": "16:30", "week": "1111100", "enabled": True},
                 {"start": "21:00", "end": "07:00", "week": "0000011", "enabled": True},
                 {"start": "12:00", "end": "13:00", "week": "1111111", "enabled": False},
             ]

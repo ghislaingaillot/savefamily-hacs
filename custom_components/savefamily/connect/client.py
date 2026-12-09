@@ -25,7 +25,6 @@ from urllib.parse import quote, urlencode
 import aiohttp
 
 from ..core.protocol import (
-    ALARM_FETCH_COUNT,
     ALARM_TYPE_OTHER,
     COMMAND_CALL_BACK,
     CONNECT_ALERT_TYPES,
@@ -66,6 +65,8 @@ _TRANSIENT_CLIENT_ERRORS = (408, 429)
 MAX_DEVICE_PAGES = 20
 # Position fields that identify nearby Wi-Fi networks; never kept in entity state.
 _PRIVATE_POSITION_KEYS = ("networks", "message", "address")
+# Alerts read per poll; the portal pages its alert list by 10.
+ALERT_PAGE_SIZE = 10
 # The contact list whose numbers the watch calls on SOS.
 CONTACT_LIST_EMERGENCY = "emergency"
 
@@ -98,6 +99,8 @@ class SaveFamilyConnectClient:
         self._closed = False
         # did -> device of the last device list: its UUID, settings and capabilities.
         self._devices: dict[str, dict[str, Any]] = {}
+        # Index in _alert_requests() of the alerts request the gateway accepts.
+        self._alerts_form = 0
 
     @property
     def refresh_token(self) -> str | None:
@@ -281,13 +284,11 @@ class SaveFamilyConnectClient:
         Connect alert ids are UUIDs; the creation time (epoch ms) serves as the increasing id the
         coordinator compares.
         """
-        data = await self._authed(
-            "GET",
-            f"/devices/identificator/{quote(did)}/alerts"
-            + _criteria(page_size=ALARM_FETCH_COUNT, order_by="createdAt"),
-        )
+        data = await self._async_get_alerts(did)
         alarms = []
         for item in _items(data):
+            if str(item.get("deviceIdentificator") or did) != did:
+                continue
             created = coerce_int(item.get("createdAt"))
             if created is None or created <= 0:
                 continue
@@ -304,6 +305,28 @@ class SaveFamilyConnectClient:
                 )
             )
         return sorted(alarms, key=lambda alarm: alarm.id)
+
+    async def _async_get_alerts(self, did: str) -> dict[str, Any]:
+        """Latest alerts, through the first request form the gateway accepts.
+
+        The portal reads the account's alerts with GET /alerts (page, pageSize 10, createdAt DESC);
+        GET /devices/identificator/{id}/alerts answers 400 to the criteria other lists accept.
+        A form answering 400 is not tried again.
+        """
+        forms = _alert_requests(did)
+        for index in range(self._alerts_form, len(forms)):
+            try:
+                data = await self._authed("GET", forms[index])
+            except SaveFamilyHTTPError as exc:
+                if exc.status != 400 or index == len(forms) - 1:
+                    raise
+                _LOGGER.debug("Alerts request %s refused, trying the next form: %s", forms[index], exc)
+                continue
+            if index != self._alerts_form:
+                _LOGGER.debug("Reading alerts with %s", forms[index])
+                self._alerts_form = index
+            return data
+        raise SaveFamilyError("no alerts request accepted")
 
     async def async_send_command(
         self, did: str, command: str, *params: str, with_model: bool = False
@@ -372,8 +395,8 @@ class SaveFamilyConnectClient:
             try:
                 periods.append(
                     DndPeriod.from_connect(
-                        str(period.get("start") or "")[:5],
-                        str(period.get("end") or "")[:5],
+                        _hh_mm(period.get("start")),
+                        _hh_mm(period.get("end")),
                         str(period.get("week") or ""),
                     )
                 )
@@ -503,13 +526,49 @@ def _error_message(text: str) -> str:
     return text[:200]
 
 
-def _criteria(*, page_size: int, order_by: str | None = None) -> str:
-    """Query string of a list request, as the portal builds it (orderBy is base64 JSON)."""
-    params: dict[str, str] = {"pageSize": str(page_size)}
+def _criteria(
+    *,
+    page_size: int,
+    order_by: str | None = None,
+    direction: str = "desc",
+    page: int | None = None,
+    filters: list[dict[str, Any]] | None = None,
+) -> str:
+    """Query string of a list request, as the portal builds it (orderBy and filters are base64 JSON)."""
+    params: dict[str, str] = {}
+    if page is not None:
+        params["page"] = str(page)
+    params["pageSize"] = str(page_size)
     if order_by is not None:
-        order = json_dumps([{"field": order_by, "sortDirection": "desc"}], separators=(",", ":"))
-        params["orderBy"] = base64.b64encode(order.encode()).decode()
+        params["orderBy"] = _b64_json([{"field": order_by, "sortDirection": direction}])
+    if filters:
+        params["filters"] = _b64_json(filters)
     return f"?{urlencode(params)}"
+
+
+def _b64_json(value: Any) -> str:
+    return base64.b64encode(json_dumps(value, separators=(",", ":")).encode()).decode()
+
+
+def _alert_requests(did: str) -> list[str]:
+    """Alert list requests, most likely accepted first (the portal's own request comes first)."""
+    device_path = f"/devices/identificator/{quote(did)}/alerts"
+    by_device = [{"field": "deviceIdentificator", "operator": "equal", "value": did}]
+    newest_first = {"page": 1, "page_size": ALERT_PAGE_SIZE, "order_by": "createdAt", "direction": "DESC"}
+    return [
+        "/alerts" + _criteria(**newest_first, filters=by_device),
+        "/alerts" + _criteria(**newest_first),
+        device_path + _criteria(**newest_first),
+        device_path + _criteria(page=1, page_size=ALERT_PAGE_SIZE),
+    ]
+
+
+def _hh_mm(value: Any) -> str:
+    """Connect times may drop the leading zero ("8:15") or add seconds ("08:15:00")."""
+    parts = str(value or "").strip().split(":")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return str(value or "")
+    return f"{int(parts[0]):02d}:{int(parts[1]):02d}"
 
 
 def _items(data: dict[str, Any]) -> list[dict[str, Any]]:
