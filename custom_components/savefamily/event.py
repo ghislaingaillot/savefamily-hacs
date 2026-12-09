@@ -5,7 +5,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import SaveFamilyConfigEntry
-from .core.protocol import ALARM_EVENT_TYPES
+from .core.protocol import ALARM_EVENT_TYPES, SaveFamilyAlarm
 from .entity import SaveFamilyEntity, async_forget_removed_watches
 
 
@@ -43,8 +43,11 @@ class SaveFamilyAlarmEvent(SaveFamilyEntity, EventEntity):
     def __init__(self, coordinator, did: str) -> None:
         super().__init__(coordinator, did)
         self._attr_unique_id = f"{did}_alarm"
-        # Listeners also run on failed refreshes with the previous data; never replay an alarm.
-        self._last_alarm_id = 0
+        # Listeners also run on failed refreshes with the previous data, and the poll that created
+        # the entity reaches it twice: the alarms of a poll already handled are not replayed. Each
+        # poll builds its own tuple, and alarm ids are not unique on Connect, so this compares the
+        # tuple itself.
+        self._handled_alarms: tuple[SaveFamilyAlarm, ...] = ()
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -59,13 +62,15 @@ class SaveFamilyAlarmEvent(SaveFamilyEntity, EventEntity):
 
     @callback
     def _async_trigger_new_alarms(self) -> None:
-        if self._did in self.coordinator.data:
-            for alarm in self.snapshot.new_alarms:
-                if alarm.id <= self._last_alarm_id:
-                    continue
-                self._last_alarm_id = alarm.id
-                attributes = alarm.as_dict()
-                attributes.pop("type")
-                self._trigger_event(alarm.type, attributes)
-                # One state write per alarm, so several alarms in one poll all reach automations.
-                self.async_write_ha_state()
+        if self._did not in self.coordinator.data:
+            return
+        new_alarms = self.snapshot.new_alarms
+        if new_alarms is self._handled_alarms:
+            return
+        self._handled_alarms = new_alarms
+        for alarm in new_alarms:
+            attributes = alarm.as_dict()
+            attributes.pop("type")
+            self._trigger_event(alarm.type, attributes)
+            # One state write per alarm, so several alarms in one poll all reach automations.
+            self.async_write_ha_state()

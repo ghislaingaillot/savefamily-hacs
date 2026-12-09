@@ -36,9 +36,13 @@ SIGNAL_WATCH_REMOVED = f"{DOMAIN}_{{}}_watch_removed"
 # Sent with a watch's did when another entry takes it over, formatted with the entry id.
 SIGNAL_WATCH_HANDED_OVER = f"{DOMAIN}_{{}}_watch_handed_over"
 # hass.data keys, shared by all entries: did -> id of the entry that handles the watch, when
-# several accounts list it, and did -> highest alarm id seen.
+# several accounts list it, did -> highest alarm id seen (Classic), and did -> keys of the alarms
+# already reported (Connect, whose alerts have no unique id).
 DATA_WATCH_OWNERS = f"{DOMAIN}_watch_owners"
 DATA_LAST_ALARM_IDS = f"{DOMAIN}_last_alarm_ids"
+DATA_SEEN_ALARM_KEYS = f"{DOMAIN}_seen_alarm_keys"
+# Alarm keys remembered per watch: twenty polls' worth of Connect alerts.
+SEEN_ALARM_KEYS_MAX = 200
 
 POLL_INTERVAL = timedelta(minutes=5)
 # A watch missing from every successful poll for this long has left the account.

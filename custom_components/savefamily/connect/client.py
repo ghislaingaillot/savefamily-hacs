@@ -14,6 +14,7 @@ import base64
 import binascii
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Container
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -30,6 +31,8 @@ from ..core.protocol import (
     CONNECT_ALERT_TYPES,
     CONNECT_COMMANDS,
     CONNECT_FEATURE_DND,
+    DEVICE_OFFLINE_MESSAGE,
+    DEVICE_OFFLINE_STATUS,
     DndPeriod,
     PhotoWallItem,
     SafeZone,
@@ -285,11 +288,11 @@ class SaveFamilyConnectClient:
     async def async_find_alarms(self, did: str) -> list[SaveFamilyAlarm]:
         """Latest alerts of the watch, oldest first.
 
-        Connect alert ids are UUIDs; the creation time (epoch ms) serves as the increasing id the
-        coordinator compares.
+        Connect alert ids are UUIDs. The creation time (epoch ms) orders the alerts, and with the
+        type and the rank among identical alerts makes the key the coordinator dedupes on.
         """
         data = await self._async_get_alerts(did)
-        alarms = []
+        alarms: list[SaveFamilyAlarm] = []
         for item in _items(data):
             if str(item.get("deviceIdentificator") or did) != did:
                 continue
@@ -306,9 +309,17 @@ class SaveFamilyConnectClient:
                     type_code=None,
                     message=message or alert_type,
                     created=_timestamp(created),
+                    key=(created, alert_type),
                 )
             )
-        return sorted(alarms, key=lambda alarm: alarm.id)
+        alarms.sort(key=lambda alarm: alarm.id)
+        # Identical alerts of the same millisecond (two safe zones left at once) differ only by rank.
+        occurrences: Counter[Any] = Counter()
+        ranked = []
+        for alarm in alarms:
+            ranked.append(replace(alarm, key=(*alarm.key, occurrences[alarm.key])))
+            occurrences[alarm.key] += 1
+        return ranked
 
     async def _async_get_alerts(self, did: str) -> dict[str, Any]:
         """Latest alerts, through the first request form the gateway accepts.
@@ -359,6 +370,9 @@ class SaveFamilyConnectClient:
         except SaveFamilyConnectForbiddenError as exc:
             # The session is fine (the device list just worked). Seen on a real watch: the gateway
             # answers 403 while the watch is switched off, and 200 once it is back on.
+            if _disconnected(self._device(did)):
+                # The server says so too: the coordinator notifies, and clears it once reconnected.
+                raise SaveFamilyResponseError(DEVICE_OFFLINE_STATUS, DEVICE_OFFLINE_MESSAGE, {}) from exc
             raise SaveFamilyError(
                 f"SaveFamily Connect refused {name} for {watch.name} (HTTP 403): the watch is "
                 "probably switched off or out of network. Try again once it is back online."
@@ -658,16 +672,42 @@ def _watch_from_device(device: dict[str, Any]) -> SaveFamilyWatch:
     )
 
 
+def _flags(device: dict[str, Any]) -> dict[str, Any]:
+    flags = device.get("flags")
+    return flags if isinstance(flags, dict) else {}
+
+
+def _disconnected(device: dict[str, Any]) -> bool | None:
+    value = _flags(device).get("isDisconnect")
+    return value if isinstance(value, bool) else None
+
+
+def _device_fields(device: dict[str, Any]) -> dict[str, Any]:
+    """State read from the device itself rather than from its latest position."""
+    flags = _flags(device)
+    settings = device.get("settings") if isinstance(device.get("settings"), dict) else {}
+    disconnected = _disconnected(device)
+    battery_low = flags.get("isBatteryLow")
+    in_or_out = flags.get("isInOrOut")
+    sound_mode = settings.get("soundMode")
+    return {
+        "battery": coerce_int(device.get("battery")),
+        "last_connection": _timestamp(device.get("lastConnection")),
+        "connected": None if disconnected is None else not disconnected,
+        "battery_low": battery_low if isinstance(battery_low, bool) else None,
+        "in_safe_zone": {"in": True, "out": False}.get(in_or_out) if isinstance(in_or_out, str) else None,
+        "reporting_interval": coerce_int(settings.get("frequency")),
+        "sound_mode": sound_mode.lower() if isinstance(sound_mode, str) and sound_mode else None,
+    }
+
+
 def _state_from_position(
     watch: SaveFamilyWatch,
     device: dict[str, Any],
     position: Any,
     previous: SaveFamilyWatchState | None,
 ) -> SaveFamilyWatchState:
-    fields = {
-        "battery": coerce_int(device.get("battery")),
-        "last_connection": _timestamp(device.get("lastConnection")),
-    }
+    fields = _device_fields(device)
     if not isinstance(position, dict):
         position = {}
     latitude = coerce_float(position.get("latitude"))

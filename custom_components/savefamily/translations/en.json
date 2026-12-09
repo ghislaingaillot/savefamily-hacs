@@ -87,6 +87,21 @@
       },
       "safe_zones": {
         "name": "Safe zones"
+      },
+      "last_connection": {
+        "name": "Last connection"
+      },
+      "reporting_interval": {
+        "name": "Location interval"
+      },
+      "sound_mode": {
+        "name": "Sound mode",
+        "state": {
+          "vibration_and_ringing": "Vibration and ringing",
+          "ringing": "Ringing",
+          "vibration": "Vibration",
+          "silence": "Silent"
+        }
       }
     },
     "binary_sensor": {
@@ -95,6 +110,12 @@
       },
       "online": {
         "name": "Online"
+      },
+      "battery_low": {
+        "name": "Battery low"
+      },
+      "in_safe_zone": {
+        "name": "In a safe zone"
       }
     },
     "button": {

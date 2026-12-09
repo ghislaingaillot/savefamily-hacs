@@ -79,7 +79,7 @@ Fill in the form:
 
 The password is not stored: Home Assistant keeps a session token that SaveFamily renews on every refresh. If Home Assistant stays off for more than 30 days, it asks you to log in again (password, then a new code).
 
-Connect watches get the device tracker, battery, last fix, steps, online and location stale entities, the alarm event (with the Connect-only types `disconnected`, `reconnected`, `standstill`, `abnormal_heart_rate` and `movement`), the SOS numbers (the watch's emergency contacts), safe zones and Do Not Disturb sensors, the latest photo, and the buttons of the commands the watch advertises. The call back action works on Connect watches too. Not available on Connect yet: the work mode select, the GSM signal sensor, and the set SOS numbers, set Do Not Disturb and position history actions. Details in [docs/CONNECT.md](docs/CONNECT.md).
+Connect watches get the device tracker, battery, last fix, steps, online and location stale entities, the battery low, in safe zone, last connection, location interval and sound mode entities, the alarm event (with the Connect-only types `disconnected`, `reconnected`, `standstill`, `abnormal_heart_rate` and `movement`), the SOS numbers (the watch's emergency contacts), safe zones and Do Not Disturb sensors, the latest photo, and the buttons of the commands the watch advertises. The call back action works on Connect watches too. Not available on Connect yet: the work mode select, the GSM signal sensor, and the set SOS numbers, set Do Not Disturb and position history actions. Details in [docs/CONNECT.md](docs/CONNECT.md).
 
 You can add several accounts, for example one per parent. A watch listed by several of them gets a single set of entities, handled by one account at a time. Another account takes the watch over, with the same entities, when that account's entry is unloaded, or has failed or no longer listed the watch for 15 minutes.
 
@@ -108,6 +108,9 @@ Extra attributes: `did`, `did_id`, `model`, `address`, `speed_kmh`, `direction_d
 | `sensor.<name>_safe_zones` | — | Number of safe zones; the list (name, coordinates, radius, enabled) is in the `zones` attribute |
 | `sensor.<name>_sos_numbers` | — | Number of SOS numbers *(diagnostic)*; `numbers` and `center_number` attributes |
 | `sensor.<name>_gsm_signal` | — | Raw GSM signal value returned by the server *(diagnostic)* |
+| `sensor.<name>_last_connection` | timestamp | When the watch last reached the server *(Connect only, diagnostic)* |
+| `sensor.<name>_location_interval` | s | Interval between location reports *(Connect only, diagnostic)* |
+| `sensor.<name>_sound_mode` | — | Vibration and ringing, ringing, vibration or silent *(Connect only, diagnostic)* |
 
 ### Alarms (Event)
 
@@ -149,8 +152,10 @@ With several watches, add `did: "<did>"` under `event_data` (the `did` attribute
 
 | Entity | Class | Description |
 |--------|-------|-------------|
-| `binary_sensor.<name>_online` | connectivity | `ON` if the last position, or on Connect the watch's last connection, is less than 15 minutes old |
+| `binary_sensor.<name>_online` | connectivity | On Connect, the connection state the server reports. Otherwise `ON` if the last position (or the watch's last connection) is less than 15 minutes old |
 | `binary_sensor.<name>_location_stale` | problem | `ON` if the last position is older than 30 minutes |
+| `binary_sensor.<name>_battery_low` | battery | `ON` when the server flags the battery as low *(Connect only)* |
+| `binary_sensor.<name>_in_a_safe_zone` | presence | `ON` when the server places the watch inside one of its safe zones *(Connect only, disabled by default)* |
 
 ### Buttons
 
@@ -278,6 +283,7 @@ Contributions are welcome! To suggest an improvement or report a bug:
 ## Credits
 
 - [Niek](https://github.com/Niek) for the [yqt-smart-api](https://github.com/Niek/yqt-smart-api) project and the reverse engineering documentation of the 3G Electronics / myaqsh.com platform
+- [madrover](https://github.com/madrover) for the Connect device state entities, the alert deduplication and the Connect config flow tests ([#9](https://github.com/ghislaingaillot/savefamily-hacs/pull/9))
 - [SaveFamily](https://savefamily.es) for the connected watches
 
 ---
@@ -367,7 +373,7 @@ Remplir le formulaire :
 
 Le mot de passe n'est pas conservé : Home Assistant garde un jeton de session que SaveFamily renouvelle à chaque rafraîchissement. Si Home Assistant reste éteint plus de 30 jours, il vous demande de vous reconnecter (mot de passe, puis un nouveau code).
 
-Les montres Connect disposent du suivi de position, de la batterie, de la dernière position, des pas, de l'état en ligne et de la position périmée, de l'événement d'alarme (avec les types propres à Connect `disconnected`, `reconnected`, `standstill`, `abnormal_heart_rate` et `movement`), des capteurs de numéros SOS (contacts d'urgence de la montre), de zones de sécurité et de Ne pas déranger, de la dernière photo, et des boutons des commandes que la montre annonce. L'action de rappel fonctionne aussi sur les montres Connect. Pas encore disponibles sur Connect : le choix du mode de fonctionnement, le capteur de signal GSM et les actions de modification des numéros SOS, de Ne pas déranger et d'historique des positions. Détails dans [docs/CONNECT.md](docs/CONNECT.md#backend-savefamily-connect).
+Les montres Connect disposent du suivi de position, de la batterie, de la dernière position, des pas, de l'état en ligne et de la position périmée, de la batterie faible, de la présence dans une zone de sécurité, de la dernière connexion, de l'intervalle de localisation et du mode sonore, de l'événement d'alarme (avec les types propres à Connect `disconnected`, `reconnected`, `standstill`, `abnormal_heart_rate` et `movement`), des capteurs de numéros SOS (contacts d'urgence de la montre), de zones de sécurité et de Ne pas déranger, de la dernière photo, et des boutons des commandes que la montre annonce. L'action de rappel fonctionne aussi sur les montres Connect. Pas encore disponibles sur Connect : le choix du mode de fonctionnement, le capteur de signal GSM et les actions de modification des numéros SOS, de Ne pas déranger et d'historique des positions. Détails dans [docs/CONNECT.md](docs/CONNECT.md#backend-savefamily-connect).
 
 Vous pouvez ajouter plusieurs comptes, par exemple un par parent. Une montre listée par plusieurs d'entre eux n'a qu'un seul jeu d'entités, géré par un compte à la fois. Un autre compte reprend la montre, avec les mêmes entités, quand l'entrée de ce compte est déchargée, ou est en échec ou ne liste plus la montre depuis 15 minutes.
 
@@ -396,6 +402,9 @@ Attributs supplémentaires : `did`, `did_id`, `model`, `address`, `speed_kmh`, `
 | `sensor.<nom>_zones_de_securite` | — | Nombre de zones de sécurité ; la liste (nom, coordonnées, rayon, active) est dans l'attribut `zones` |
 | `sensor.<nom>_numeros_sos` | — | Nombre de numéros SOS *(diagnostic)* ; attributs `numbers` et `center_number` |
 | `sensor.<nom>_signal_gsm` | — | Valeur brute du signal GSM renvoyée par le serveur *(diagnostic)* |
+| `sensor.<nom>_derniere_connexion` | timestamp | Dernière connexion de la montre au serveur *(Connect uniquement, diagnostic)* |
+| `sensor.<nom>_intervalle_de_localisation` | s | Intervalle entre deux remontées de position *(Connect uniquement, diagnostic)* |
+| `sensor.<nom>_mode_sonore` | — | Vibreur et sonnerie, sonnerie, vibreur ou silencieux *(Connect uniquement, diagnostic)* |
 
 ### Alarmes (Event)
 
@@ -437,8 +446,10 @@ Avec plusieurs montres, ajoutez `did: "<did>"` sous `event_data` (l'attribut `di
 
 | Entité | Classe | Description |
 |--------|--------|-------------|
-| `binary_sensor.<nom>_en_ligne` | connectivity | `ON` si la dernière position, ou sur Connect la dernière connexion de la montre, date de moins de 15 minutes |
+| `binary_sensor.<nom>_en_ligne` | connectivity | Sur Connect, l'état de connexion indiqué par le serveur. Sinon `ON` si la dernière position (ou la dernière connexion de la montre) date de moins de 15 minutes |
 | `binary_sensor.<nom>_position_obsolete` | problem | `ON` si la dernière position a plus de 30 minutes |
+| `binary_sensor.<nom>_batterie_faible` | battery | `ON` quand le serveur signale une batterie faible *(Connect uniquement)* |
+| `binary_sensor.<nom>_dans_une_zone_de_securite` | presence | `ON` quand le serveur place la montre dans une de ses zones de sécurité *(Connect uniquement, désactivé par défaut)* |
 
 ### Boutons (Buttons)
 
@@ -566,6 +577,7 @@ Les contributions sont les bienvenues ! Pour proposer une amélioration ou signa
 ## Crédits
 
 - [Niek](https://github.com/Niek) pour le projet [yqt-smart-api](https://github.com/Niek/yqt-smart-api) et la documentation de reverse engineering de la plateforme 3G Electronics / myaqsh.com
+- [madrover](https://github.com/madrover) pour les entités d'état des montres Connect, la déduplication des alertes et les tests de configuration Connect ([#9](https://github.com/ghislaingaillot/savefamily-hacs/pull/9))
 - [SaveFamily](https://savefamily.es) pour les montres connectées
 
 ---

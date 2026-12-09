@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Container, Sequence
+from collections.abc import Container, Hashable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -262,8 +262,14 @@ class SaveFamilyWatchState:
     battery: int | None = None
     step_count: int | None = None
     last_fix: datetime | None = None
-    # When the watch last reached the server, if the backend reports it (Connect only).
+    # Reported by the server on Connect only; None on Classic.
     last_connection: datetime | None = None
+    connected: bool | None = None
+    battery_low: bool | None = None
+    in_safe_zone: bool | None = None
+    # Seconds between location reports.
+    reporting_interval: int | None = None
+    sound_mode: str | None = None
     address: str | None = None
     speed: float | None = None
     direction: float | None = None
@@ -285,6 +291,9 @@ class SaveFamilyAlarm:
     type_code: int | None
     message: str
     created: datetime | None
+    # Identity of an alarm whose id is not unique (Connect: creation time, type and rank among
+    # identical alerts). None when the id itself is unique and increasing (Classic row ids).
+    key: Hashable | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
