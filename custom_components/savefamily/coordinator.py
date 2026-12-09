@@ -39,6 +39,7 @@ from .core.protocol import (
     SaveFamilyWatchSettings,
     SaveFamilyWatchState,
 )
+from .registry import async_get_watch_device
 
 if TYPE_CHECKING:
     from .connect.client import SaveFamilyConnectClient
@@ -200,16 +201,19 @@ class SaveFamilyDataUpdateCoordinator(_DelayedRefreshMixin, DataUpdateCoordinato
     @callback
     def _async_adopt_entities(self, did: str) -> None:
         """Enable the watch's device and entities, disabled with an entry that had the watch."""
-        device_reg = dr.async_get(self.hass)
-        if (device := device_reg.async_get_device(identifiers={(DOMAIN, did)})) is None:
-            return
-        if device.disabled_by is dr.DeviceEntryDisabler.CONFIG_ENTRY:
-            device_reg.async_update_device(device.id, disabled_by=None)
-        entity_reg = er.async_get(self.hass)
         entry_id = self.config_entry.entry_id
-        for entity in er.async_entries_for_device(entity_reg, device.id, include_disabled_entities=True):
+        device_reg = dr.async_get(self.hass)
+        device = async_get_watch_device(device_reg, did, entry_id)
+        if device is not None and device.disabled_by is dr.DeviceEntryDisabler.CONFIG_ENTRY:
+            device_reg.async_update_device(device.id, disabled_by=None)
+        # Found by unique id ("<did>_<key>"), not through the device: since Home Assistant 2026.8
+        # the entry that had the watch has a device of its own.
+        entity_reg = er.async_get(self.hass)
+        prefix = f"{did}_"
+        for entity in list(entity_reg.entities.values()):
             if (
                 entity.platform == DOMAIN
+                and entity.unique_id.startswith(prefix)
                 and entity.config_entry_id != entry_id
                 and entity.disabled_by is er.RegistryEntryDisabler.CONFIG_ENTRY
             ):

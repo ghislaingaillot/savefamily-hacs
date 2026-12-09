@@ -53,6 +53,7 @@ from .core.protocol import (
     normalize_phone_number,
     supports_dnd_schedule,
 )
+from .registry import async_release_watch_device
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -310,8 +311,7 @@ def _async_track_devices(
                 shown_dids |= dids
                 continue
             del missing_since[device.id]
-            # Removes only this entry's link: another entry (second parent account) may share the watch.
-            device_reg.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+            async_release_watch_device(device_reg, device.id, entry.entry_id)
             _async_forget_watches(hass, entry, dids)
         coordinator.async_release_watches(shown_dids)
 
